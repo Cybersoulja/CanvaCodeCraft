@@ -1,4 +1,6 @@
-# CLAUDE.md - AI Assistant Guide for CanvaCodeCraft
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project Overview
 
@@ -43,6 +45,8 @@ CanvaCodeCraft/
 │       ├── main.tsx          # React entry point
 │       ├── index.css         # Global styles
 │       ├── components/
+│       │   ├── auth-gate.tsx # Password gate wrapping the app (see server/auth.ts)
+│       │   ├── canva/        # Canva connect button + asset picker dialog
 │       │   ├── canvas/       # Visual game canvas (drag-drop target)
 │       │   ├── editor/       # Monaco-based Ink script editor
 │       │   ├── export/       # Export dialog with multiple formats
@@ -55,12 +59,15 @@ CanvaCodeCraft/
 │       │   ├── ink-language.ts   # Monaco Ink language registration
 │       │   ├── ink-utils.ts      # Ink script utilities
 │       │   ├── queryClient.ts    # TanStack Query config
+│       │   ├── scene-utils.ts    # Pure scene/element array helpers
 │       │   └── utils.ts          # General utilities (cn helper)
 │       └── pages/
 │           ├── workspace.tsx # Main workspace page
 │           └── not-found.tsx # 404 page
 ├── server/                    # Backend application
-│   ├── index.ts              # Express server entry point
+│   ├── index.ts              # Express server entry point (session + auth wiring)
+│   ├── auth.ts               # Shared-password login/session middleware
+│   ├── canva.ts              # Canva OAuth (PKCE) + REST API client
 │   ├── routes.ts             # API route definitions
 │   ├── storage.ts            # Database storage layer
 │   ├── db.ts                 # Database connection
@@ -107,12 +114,58 @@ npm start
 
 # Push database schema changes
 npm run db:push
+
+# Tests (Vitest)
+npm test                                        # run all once
+npm run test:watch                              # watch mode
+npx vitest run client/src/lib/ink-utils.test.ts # single file
+npx vitest run -t "some test name"              # single test by name
 ```
+
+`npm run check` is plain `tsc` (whole project, no emit). There is no linter.
+The dev server needs `DATABASE_URL`, `APP_PASSWORD` and `SESSION_SECRET` set
+(e.g. in `.env`) or it throws at boot.
+
+## Architecture Notes
+
+Things that span multiple files and aren't obvious from any one of them:
+
+- **One process serves everything.** `server/index.ts` runs Express and, in
+  development, mounts Vite as middleware (`server/vite.ts`); in production it
+  serves `dist/`. The port is hardcoded to 5000.
+- **Auth ordering matters.** `server/index.ts` registers `/api/auth/*`
+  (`server/auth.ts`) *before* `app.use("/api", requireAuth)`, then calls
+  `registerRoutes`. Every other `/api` route is therefore session-gated; a new
+  public endpoint has to be registered before that `requireAuth` line. The
+  client-side counterpart is `components/auth-gate.tsx`, which wraps the app in
+  `App.tsx`.
+- **Sessions are in-memory** (`memorystore`), so every server restart logs
+  everyone out. `connect-pg-simple` and `passport` are installed but unused.
+- **Startup recovery.** On boot `storage.recoverInterruptedExportJobs()` runs
+  before routes are registered, to fix up zip export jobs left `processing` by
+  a crash.
+- **Export jobs are dual-path.** The client (`components/export/index.tsx`)
+  generates every format's file content and POSTs it to `/api/exports`. For
+  json/ink/html the server validates, stores base64 in `exportJobs`, and
+  returns 201 already `completed`. For zip it validates filenames against
+  `ALLOWED_ZIP_FILENAMES`, returns 202, and builds the archive in the
+  background with `archiver`; the client polls `GET /api/exports/:id`. The
+  JSON body limit is raised to 60mb in `server/index.ts` to fit this.
+- **Canva OAuth state is in-memory.** `server/canva.ts` keeps PKCE
+  verifiers in a process-local `Map` (10 min TTL), so an OAuth flow started
+  before a restart can't complete. Tokens live in the single-row
+  `canvaConnections` table.
+- **`@shared/schema` is the contract.** Types, Zod insert schemas (via
+  `drizzle-zod`) and Drizzle tables are all defined once in
+  `shared/schema.ts` and imported by both client and server.
 
 ## API Routes
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
+| POST | `/api/auth/login` | Body `{ password }`; sets `session.authenticated` (public) |
+| POST | `/api/auth/logout` | Destroys the session (public) |
+| GET | `/api/auth/status` | `{ authenticated }` (public) |
 | GET | `/api/games` | List all games |
 | GET | `/api/games/:id` | Get specific game |
 | POST | `/api/games` | Create new game |
@@ -190,6 +243,8 @@ canvaAssets {
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `DATABASE_URL` | PostgreSQL connection string (Neon) | Yes |
+| `APP_PASSWORD` | Shared password gating access to the whole app (no per-user accounts exist) | Yes |
+| `SESSION_SECRET` | Random string used to sign session cookies | Yes |
 | `CANVA_CLIENT_ID` | Canva integration's Client ID (Developer Portal → your integration → Configuration) | Only for Canva asset import |
 | `CANVA_CLIENT_SECRET` | Canva integration's Client Secret | Only for Canva asset import |
 | `CANVA_REDIRECT_URI` | Overrides the auto-computed OAuth redirect URI (`<request origin>/api/canva/oauth/callback`). Set this if the app runs behind a proxy that changes the scheme/host Express sees. | No |
@@ -282,9 +337,16 @@ npm run test:watch
 
 ## Security Considerations
 - ZIP export validates filenames against allowlist
-- HTML export escapes user content (`escapeHtml`, `escapeAttr` functions)
-- API input validation using Zod schemas
-- CORS and session handling via Express middleware
+- HTML export escapes user content (`escapeHtml`, `escapeAttr` functions) and
+  JSON-embeds the Ink script with `<` escaped so it can't break out of the
+  `<script>` tag
+- API input validation using Zod schemas (note: `PATCH /api/games/:id`
+  currently passes `req.body` straight to `storage.updateGame` with no Zod
+  check, unlike `POST /api/games`)
+- The whole app is gated behind a single shared password (`APP_PASSWORD`,
+  `server/auth.ts`) rather than per-user accounts - there is no multi-tenant
+  isolation, so anyone with the password can see/edit all games and the
+  single global Canva connection
 
 ## Build & Deployment
 - Development: `npm run dev` runs both Vite and Express on port 5000

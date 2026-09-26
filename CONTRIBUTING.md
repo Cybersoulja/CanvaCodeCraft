@@ -21,7 +21,11 @@ Create `.env`:
 
 ```env
 DATABASE_URL=your_postgresql_connection_string
+APP_PASSWORD=choose_a_shared_password
+SESSION_SECRET=choose_a_random_string
 ```
+
+`APP_PASSWORD` gates the whole app behind a single shared login, and `SESSION_SECRET` signs session cookies. The server refuses to start without them.
 
 Run the development environment:
 
